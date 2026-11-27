@@ -1,0 +1,14 @@
+services:
+  penalty-box:
+    build: .
+    container_name: penalty-box
+    ports:
+      - "8000:8000"
+    environment:
+      PENALTY_DB_PATH: /data/penalty_box.db
+    volumes:
+      - penalty-data:/data
+    restart: unless-stopped
+
+volumes:
+  penalty-data:
