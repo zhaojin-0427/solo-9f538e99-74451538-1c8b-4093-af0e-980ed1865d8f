@@ -22,7 +22,7 @@ python -m pip install -r requirements.txt
 PENALTY_DB_PATH=./penalty_box.db uvicorn app.main:app --reload --port 8000
 ```
 
-测试：`python -m pytest tests/ -v`（18 个用例：10 个引擎规则 + 8 个 API 端到端）。
+测试：`python -m pytest tests/ -v`（25 个用例：10 个引擎规则 + 8 个 API 端到端 + 7 个记罚合批）。
 
 ## 设计要点：事件溯源 + 纯函数重放
 
@@ -33,6 +33,28 @@ PENALTY_DB_PATH=./penalty_box.db uvicorn app.main:app --reload --port 8000
 
 这直接支撑了撤球需求：撤销进球不是修改旧记录，而是追加一条 `goal_revoked`
 事件后整体重放；任何时刻重算结果都一致。
+
+## 写调度：同秒记罚合用一次提交（group commit）
+
+停表后两台终端可能同时登记同一比赛秒的小罚。所有写接口
+（记罚 / 进球 / 离席 / 撤球 / 时钟）都先排进 `app/dispatch.py` 的一个
+FIFO 写队列，由“先到者担任排水工”的请求线程就地按**接单顺序**串行办理：
+
+- **同秒合批**：处理到一笔记罚单时，把队列里*已经排在一起等候处理*的
+  连续同秒记罚一并取出，合用一个 `BEGIN IMMEDIATE … COMMIT`，即一次
+  SQLite 提交；单批上限 50 笔。
+- **单笔轮到就办**：不设等待窗口、不人为拖延；队列里只有一笔就立即单独提交。
+- **交错拆分**：队列中夹在记罚之间的进球或其他写入会打断合批，各自分开提交；
+  不同秒的记罚也不并批。
+- **各拿各的回执**：同批记罚在同一事务里依次落库，每笔在提交前各自记下自己的
+  罚单号、版本和“记到该笔时”的名单，整组提交后分头发回，响应格式不变。
+- **整组回滚**：任一笔写库失败，整个事务回滚，组内每笔都收到同一个失败；
+  调度器不受影响的继续办理后续请求。
+- **读隔离**：查询接口经 `store.read_lock()` 与写事务互斥，只能看到整组
+  写入之前或提交之后的完整状态，绝不会读到组内半截数据。
+
+`EventStore.commit_count` / `rollback_count` 记录提交 / 回滚次数，
+`tests/test_batch.py` 据此核对合批确实只提交一次。
 
 ### 规则落地方式
 
@@ -47,6 +69,11 @@ PENALTY_DB_PATH=./penalty_box.db uvicorn app.main:app --reload --port 8000
 | 已确认离席在当时还不能放行则驳回撤销，保留原罚时 | 写入撤销事件前先做“候选重放”，`violations` 非空则 409 驳回，事件不入库 |
 | 重算期间照常记罚和确认离席 | 单进程写锁 + `BEGIN IMMEDIATE` 串行化所有写事务，事件随时可追加，重放始终基于完整日志 |
 | 撤球只能按提交时最新记录生效，并发变动提示重试 | 乐观并发：请求带 `expected_version`（即 `/api/state` 的 version），不符则 409 提示重试 |
+| 同时到达的同秒记罚合用一次 SQLite 提交 | FIFO 写队列 + 就地排水：相邻同秒记罚合批，一个 `BEGIN IMMEDIATE … COMMIT` |
+| 赛务写入按接单顺序处理，夹在其他写入之间的记罚分开提交 | 所有写接口共用同一队列严格按入队顺序办理；合批只合并队首连续同组同秒的单子 |
+| 每笔记罚拿到自己的罚单号、版本和记到该笔时的名单 | 批内逐笔落库后即取 `version()` 与名单快照存入该笔回执，整组提交后分头发回 |
+| 查询只能看到整组写入前或提交后的完整状态 | 写事务全程持有存储锁，查询走 `read_lock()` 互斥 |
+| 写库失败整组回滚、每笔报失败、后续继续办理 | 批内任一异常 → 事务回滚 → 同批每单收到同一异常；调度器继续排空后续队列 |
 
 ## API 一览
 
@@ -79,11 +106,12 @@ PENALTY_DB_PATH=./penalty_box.db uvicorn app.main:app --reload --port 8000
 ```
 app/
   engine.py    纯函数罚时重算引擎（无 IO，可单测）
-  db.py        SQLite append-only 事件存储（WAL、重入事务、写锁）
+  db.py        SQLite append-only 事件存储（WAL、重入事务、写锁、读锁、提交计数）
+  dispatch.py  单进程写调度：FIFO 队列、同秒记罚合批、整组回滚
   schemas.py   Pydantic 请求/响应模型
   main.py      FastAPI 路由与并发/时钟/撤球校验
-tests/         18 个 pytest 用例
-scripts/smoke_http.py  真实 HTTP 端到端冒烟脚本
+tests/         25 个 pytest 用例（含 test_batch.py 合批专项 7 个）
+scripts/smoke_http.py  真实 HTTP 端到端冒烟脚本（含同秒并发记罚演示）
 Dockerfile, docker-compose.yml, requirements.txt
 ```
 
@@ -91,6 +119,13 @@ Dockerfile, docker-compose.yml, requirements.txt
 
 - 本沙箱内没有 Docker 守护进程，`docker compose up` 未做实机验证；
   已做 YAML 校验、镜像内启动命令与本地 uvicorn 实测一致、容器自带 healthcheck。
+- 合批是“已排队即合”的机会式合批，不设等待窗口：并发请求若没赶上同一批
+  （例如第二笔到达时第一笔已开始办理），就各自单独提交——结果仍正确，
+  只是提交次数偏多。
+- 排水工由请求线程就地担任，突发时第一个请求的延迟会包含后续单子的办理
+  （均为毫秒级本地事务）；未设独立写线程。
+- “失败后继续办理”保障的是普通写失败（如磁盘满、约束冲突）后事务回滚、
+  连接仍可用；数据库文件损坏等连接级硬故障不在保障范围内。
 - 面向单场比赛单实例设计；多实例水平部署需要把进程内写锁换成数据库级
   串行化（当前已用 `BEGIN IMMEDIATE` + busy_timeout，多实例也能保证单写者，
   但未做跨进程压测）。

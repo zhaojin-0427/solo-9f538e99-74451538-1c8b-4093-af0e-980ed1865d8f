@@ -82,3 +82,20 @@ print("   重算后2号:", t2["end_reason"], "released=", t2["released"],
       "ended_at=", t2["ended_at"])
 print("== 审计日志事件种类:",
       [e["kind"] for e in call("GET", "/api/events")[1]["events"]])
+
+# 停表后两台终端同时登记同秒小罚：并发提交，合用一次 SQLite 提交，
+# 每笔仍各拿各的罚单号、版本和“记到该笔时”的名单。
+import concurrent.futures
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    pair = list(pool.map(
+        lambda no: call("POST", "/api/penalties",
+                        {"game_second": 300, "team": "A", "player": no}),
+        ["21", "22"]))
+for code, resp in pair:
+    t = resp["data"]["ticket"]
+    s = resp["data"]["state"]
+    print(f"== 同秒并发记罚 {t['player']}号@300 -> HTTP {code} "
+          f"单号={t['ticket_no']} 版本={resp['version']} "
+          f"记到该笔时名单共{len(s['penalties'])}张")
+print("== 最终版本:", call("GET", "/api/state")[1]["version"])

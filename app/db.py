@@ -36,6 +36,8 @@ class EventStore:
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._tx_failed = False
+        self._commits = 0
+        self._rollbacks = 0
         self._conn = sqlite3.connect(
             self.db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -43,6 +45,26 @@ class EventStore:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+
+    @property
+    def commit_count(self) -> int:
+        """已完成的写事务提交次数（同秒记罚合批只算一次）。"""
+        return self._commits
+
+    @property
+    def rollback_count(self) -> int:
+        """已回滚的写事务次数（写库失败整组回滚时 +1）。"""
+        return self._rollbacks
+
+    @contextmanager
+    def read_lock(self) -> Iterator[None]:
+        """读临界区：与写事务互斥。
+
+        写事务（含同秒记罚的整组合批）全程持有同一把锁，因此查询只能看到
+        整组写入之前或提交之后的完整状态，绝不会读到组内半截数据。
+        """
+        with self._lock:
+            yield
 
     @contextmanager
     def write_lock(self) -> Iterator[None]:
@@ -58,12 +80,15 @@ class EventStore:
                 yield
                 if outer and self._tx_failed:
                     self._conn.execute("ROLLBACK")
+                    self._rollbacks += 1
                 elif outer:
                     self._conn.execute("COMMIT")
+                    self._commits += 1
             except Exception:
                 if outer:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
+                        self._rollbacks += 1
                 else:
                     # 内层失败：标记事务，外层结束时统一回滚
                     self._tx_failed = True
